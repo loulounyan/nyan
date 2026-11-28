@@ -1,0 +1,893 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>NEON BLAST TETRIS</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  #wrap{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+  canvas{display:block;background:#000}
+  #pad{display:none;grid-template-columns:repeat(4,1fr);gap:8px;width:min(96vw,520px);padding:8px 0 calc(8px + env(safe-area-inset-bottom));box-sizing:border-box}
+  #pad button{height:56px;border:2px solid #4a6bff;border-radius:12px;background:rgba(20,26,70,.85);color:#cfe0ff;font:900 18px "Arial Black",Arial,sans-serif;touch-action:none;box-shadow:0 0 12px rgba(80,120,255,.45)}
+  #pad button:active{background:#3a56e0;color:#fff}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <div id="pad">
+    <button data-k="ArrowLeft" data-hold="1">◀</button>
+    <button data-k="ArrowDown" data-hold="1">▼</button>
+    <button data-k="ArrowRight" data-hold="1">▶</button>
+    <button data-k="Space">DROP</button>
+    <button data-k="KeyZ">↺</button>
+    <button data-k="ArrowUp">↻</button>
+    <button data-k="KeyC">HOLD</button>
+    <button data-k="KeyP">❚❚</button>
+  </div>
+</div>
+<script>
+"use strict";
+/* =====================================================================
+   NEON BLAST TETRIS  (single-file / no assets)
+   PC:  ←→ 移動  ↓ ソフトドロップ  ↑/X 右回転  Z 左回転
+        SPACE ハードドロップ  C/Shift ホールド  P ポーズ  M 音楽  R リスタート
+   スマホ: 画面下のボタン
+   ===================================================================== */
+const COLS = 10, ROWS = 20, CELL = 32, BX = 270, BY = 60, W = 840, H = 740;
+const DAS = 0.16, ARR = 0.035, LOCK_DELAY = 0.5, CLEAR_TIME = 0.6;
+
+const COLORS = {
+  I: [0, 240, 255], O: [255, 230, 0], T: [190, 60, 255], S: [60, 255, 90],
+  Z: [255, 50, 70], J: [60, 110, 255], L: [255, 150, 20]
+};
+const SHAPES = {
+  I: [[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]],
+  O: [[1,1],[1,1]],
+  T: [[0,1,0],[1,1,1],[0,0,0]],
+  S: [[0,1,1],[1,1,0],[0,0,0]],
+  Z: [[1,1,0],[0,1,1],[0,0,0]],
+  J: [[1,0,0],[1,1,1],[0,0,0]],
+  L: [[0,0,1],[1,1,1],[0,0,0]]
+};
+const ORDER = "IOTSZJL".split("");
+const KICKS = [[0,0],[-1,0],[1,0],[0,-1],[-2,0],[2,0],[-1,-1],[1,-1]];
+
+/* ---------------------------------------------------------- utilities */
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rnd = (a, b) => a + Math.random() * (b - a);
+const rotCW = m => m[0].map((_, c) => m.map(r => r[c]).reverse());
+const rotCCW = m => m[0].map((_, c) => m.map(r => r[m[0].length - 1 - c]));
+const shade = (c, k) => [clamp(c[0] * k, 0, 255) | 0, clamp(c[1] * k, 0, 255) | 0, clamp(c[2] * k, 0, 255) | 0];
+const mixc = (a, b, t) => [a[0] + (b[0] - a[0]) * t | 0, a[1] + (b[1] - a[1]) * t | 0, a[2] + (b[2] - a[2]) * t | 0];
+const css = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+function hsv2rgb(h, s, v) {
+  h = ((h % 1) + 1) % 1;
+  const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
+  const [r, g, b] = [[v,t,p],[q,v,p],[p,v,t],[p,q,v],[t,p,v],[v,p,q]][i % 6];
+  return [r * 255 | 0, g * 255 | 0, b * 255 | 0];
+}
+const RAINBOW = Array.from({ length: 36 }, (_, i) => hsv2rgb(i / 36, 0.85, 1));
+const rainbow = x => RAINBOW[((Math.floor(x * 36) % 36) + 36) % 36];
+
+function rr(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+const glowCache = new Map();
+function glow(radius, color, k = 1) {            // 加算合成用の光のにじみ
+  const key = radius + "|" + color + "|" + k;
+  let s = glowCache.get(key);
+  if (s) return s;
+  s = document.createElement("canvas");
+  s.width = s.height = radius * 2;
+  const g = s.getContext("2d");
+  const grd = g.createRadialGradient(radius, radius, 0, radius, radius, radius);
+  for (let i = 0; i <= 8; i++) {
+    const t = i / 8;
+    grd.addColorStop(t, `rgba(${color[0]},${color[1]},${color[2]},${Math.pow(1 - t, 2) * k})`);
+  }
+  g.fillStyle = grd;
+  g.fillRect(0, 0, radius * 2, radius * 2);
+  glowCache.set(key, s);
+  return s;
+}
+
+const cellCache = new Map();
+function cellSprite(color, size = CELL) {
+  const key = color + "|" + size;
+  let s = cellCache.get(key);
+  if (s) return s;
+  s = document.createElement("canvas");
+  s.width = s.height = size;
+  const g = s.getContext("2d");
+  rr(g, 0, 0, size, size, 4); g.fillStyle = css(shade(color, 0.35)); g.fill();
+  rr(g, 2, 2, size - 4, size - 4, 3); g.fillStyle = css(shade(color, 0.85)); g.fill();
+  rr(g, 5, 5, size - 10, size - 10, 2); g.fillStyle = css(mixc(color, [255,255,255], 0.35)); g.fill();
+  g.fillStyle = "rgba(255,255,255,.6)"; g.fillRect(5, 5, size - 10, 3);
+  g.fillStyle = "rgba(255,255,255,.3)"; g.fillRect(5, 5, 3, size - 10);
+  rr(g, 0.5, 0.5, size - 1, size - 1, 4); g.strokeStyle = css(mixc(color, [255,255,255], 0.6)); g.lineWidth = 1; g.stroke();
+  cellCache.set(key, s);
+  return s;
+}
+
+const FONT = '"Arial Black","Helvetica Neue",Arial,sans-serif';
+function text(g, str, size, color, x, y, align = "left", base = "top", outline = true) {
+  g.font = `900 ${size}px ${FONT}`;
+  g.textAlign = align; g.textBaseline = base; g.lineJoin = "round";
+  if (outline) { g.lineWidth = Math.max(3, size / 7); g.strokeStyle = "#000"; g.strokeText(str, x, y); }
+  g.fillStyle = color;
+  g.fillText(str, x, y);
+}
+
+/* ---------------------------------------------------------- sound (WebAudio合成) */
+const NOTE = { A4: 440, B4: 493.88, C5: 523.25, D5: 587.33, E5: 659.25, F5: 698.46, G5: 783.99, A5: 880, R: 0 };
+// ロシア民謡「コロベイニキ」(パブリックドメイン)
+const MEL = [["E5",1],["B4",.5],["C5",.5],["D5",1],["C5",.5],["B4",.5],["A4",1],["A4",.5],["C5",.5],
+  ["E5",1],["D5",.5],["C5",.5],["B4",1.5],["C5",.5],["D5",1],["E5",1],["C5",1],["A4",1],["A4",1],["R",1],
+  ["D5",1.5],["F5",.5],["A5",1],["G5",.5],["F5",.5],["E5",1.5],["C5",.5],["E5",1],["D5",.5],["C5",.5],
+  ["B4",1],["B4",.5],["C5",.5],["D5",1],["E5",1],["C5",1],["A4",1],["A4",1],["R",1]];
+
+class Sound {
+  constructor() { this.ctx = null; this.music = true; this.timer = null; this.tempo = 1; this.idx = 0; this.nextT = 0; }
+  init() {
+    if (this.ctx) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      const ctx = this.ctx = new AC();
+      const comp = ctx.createDynamicsCompressor();
+      this.master = ctx.createGain(); this.master.gain.value = 0.7;
+      this.master.connect(comp); comp.connect(ctx.destination);
+      this.bgm = ctx.createGain(); this.bgm.gain.value = 0.55; this.bgm.connect(this.master);
+      const dl = ctx.createDelay(1); dl.delayTime.value = 0.2;
+      const fb = ctx.createGain(); fb.gain.value = 0.3;
+      const wet = ctx.createGain(); wet.gain.value = 0.35;
+      this.bgm.connect(dl); dl.connect(fb); fb.connect(dl); dl.connect(wet); wet.connect(this.master);
+      const len = ctx.sampleRate;
+      this.noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const d = this.noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) { this.ctx = null; }
+  }
+  resume() { if (this.ctx && this.ctx.state === "suspended") this.ctx.resume(); }
+  tone(freq, dur, type = "square", vol = 0.2, slide = 0, t0 = null, dest = null) {
+    const ctx = this.ctx; if (!ctx || !freq) return;
+    const t = t0 === null ? ctx.currentTime : t0;
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(20, freq * (1 + slide)), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(vol, t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(dest || this.master);
+    o.start(t); o.stop(t + dur + 0.03);
+  }
+  noise(dur, vol) {
+    const ctx = this.ctx; if (!ctx) return;
+    const s = ctx.createBufferSource(); s.buffer = this.noiseBuf;
+    const g = ctx.createGain(), f = ctx.createBiquadFilter();
+    f.type = "lowpass"; f.frequency.value = 1800;
+    const t = ctx.currentTime;
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(this.master);
+    s.start(t); s.stop(t + dur + 0.02);
+  }
+  seq(list) {
+    if (!this.ctx) return;
+    let t = this.ctx.currentTime;
+    for (const [f, d, type, vol, slide] of list) { this.tone(f, d * 1.6, type, vol, slide || 0, t); t += d; }
+  }
+  play(name) {
+    if (!this.ctx) return;
+    const arp = [523, 659, 784, 1047, 1319, 1568, 2093];
+    switch (name) {
+      case "move": this.tone(520, 0.03, "square", 0.05); break;
+      case "rotate": this.tone(660, 0.06, "square", 0.08, 0.5); break;
+      case "hold": this.tone(300, 0.1, "sine", 0.25, 1.0); break;
+      case "lock": this.tone(130, 0.12, "sine", 0.4, -0.5); break;
+      case "hard": this.noise(0.1, 0.35); this.tone(80, 0.22, "sine", 0.6, -0.6); break;
+      case "clear1": case "clear2": case "clear3": case "clear4": {
+        const n = +name.slice(5);
+        const l = arp.slice(0, n + 1).map(f => [f, 0.06, "square", 0.12]);
+        if (n === 4) l.push([1047, 0.3, "sawtooth", 0.14]);
+        this.seq(l); break;
+      }
+      case "combo": this.seq([[900, 0.05, "square", 0.1, 0.4], [1200, 0.08, "square", 0.1]]); break;
+      case "level": this.seq([392, 523, 659, 784, 1047, 1319].map(f => [f, 0.09, "sawtooth", 0.14])); break;
+      case "perfect": this.seq(arp.map(f => [f, 0.07, "square", 0.14])); break;
+      case "over": this.tone(440, 0.8, "sawtooth", 0.22, -0.8); break;
+      case "go": this.seq([[440, 0.08, "square", 0.12], [660, 0.12, "square", 0.12]]); break;
+    }
+  }
+  startBGM() {
+    if (!this.ctx || !this.music) return;
+    this.stopBGM();
+    this.bgm.gain.cancelScheduledValues(0);
+    this.bgm.gain.setValueAtTime(0.55, this.ctx.currentTime);
+    this.idx = 0; this.nextT = this.ctx.currentTime + 0.1;
+    this.timer = setInterval(() => this.sched(), 80);
+  }
+  sched() {
+    const ctx = this.ctx; if (!ctx) return;
+    while (this.nextT < ctx.currentTime + 0.4) {
+      const [n, b] = MEL[this.idx];
+      const dur = b * 0.36 / this.tempo;
+      if (n !== "R") this.tone(NOTE[n], dur * 1.05, "square", 0.07, 0, this.nextT, this.bgm);
+      this.nextT += dur;
+      this.idx = (this.idx + 1) % MEL.length;
+    }
+  }
+  stopBGM(fade = 0) {
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    if (fade && this.ctx) this.bgm.gain.linearRampToValueAtTime(0.0001, this.ctx.currentTime + fade);
+  }
+  toggleMusic(playing) {
+    this.music = !this.music;
+    if (!this.music) this.stopBGM(0.05); else if (playing) this.startBGM();
+  }
+  pause(p) { if (this.ctx) { p ? this.ctx.suspend() : this.ctx.resume(); } }
+}
+
+/* ---------------------------------------------------------- effects */
+class FX {
+  constructor() {
+    this.parts = []; this.rings = []; this.texts = []; this.streaks = []; this.timers = [];
+    this.shake = 0; this.flash = 0; this.flashColor = [255, 255, 255]; this.zoom = 0;
+  }
+  burst(x, y, color, n = 20, speed = 300, size = 4, life = [0.4, 1.0], grav = 500) {
+    if (this.parts.length > 1800) return;
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, s = rnd(0.15, 1) * speed, l = rnd(life[0], life[1]);
+      this.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, l, ml: l,
+        c: color || RAINBOW[(Math.random() * 36) | 0], s: size * rnd(0.6, 1.3), g: grav });
+    }
+  }
+  ring(x, y, color, maxr = 160, life = 0.6, width = 5) { this.rings.push({ x, y, maxr, l: life, ml: life, c: color, w: width }); }
+  popup(txt, x, y, color, size = 48, life = 1.4, vy = -40, pop = true) { this.texts.push({ txt, x, y, l: life, ml: life, c: color, size, vy, pop }); }
+  after(delay, fn) { this.timers.push({ t: delay, fn }); }
+  streak(x, y1, y2, w, color, life = 0.35) { this.streaks.push({ x, y1, y2, w, l: life, ml: life, c: color }); }
+  update(dt) {
+    for (const p of this.parts) { p.vx *= 0.985; p.vy += p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.l -= dt; }
+    this.parts = this.parts.filter(p => p.l > 0);
+    for (const r of this.rings) r.l -= dt;
+    this.rings = this.rings.filter(r => r.l > 0);
+    for (const t of this.texts) { t.l -= dt; t.y += t.vy * dt; }
+    this.texts = this.texts.filter(t => t.l > 0);
+    for (const s of this.streaks) s.l -= dt;
+    this.streaks = this.streaks.filter(s => s.l > 0);
+    for (const t of this.timers) t.t -= dt;
+    const due = this.timers.filter(t => t.t <= 0);
+    this.timers = this.timers.filter(t => t.t > 0);
+    for (const t of due) t.fn();
+    this.shake *= Math.exp(-dt * 9);
+    this.zoom *= Math.exp(-dt * 8);
+    this.flash *= Math.exp(-dt * 6);
+  }
+  draw(g) {
+    g.save();
+    g.globalCompositeOperation = "lighter";
+    for (const s of this.streaks) {
+      const t = s.l / s.ml, w = Math.max(1, s.w * t);
+      g.fillStyle = css(s.c, 0.55 * t);
+      g.fillRect(s.x + (s.w - w) / 2, s.y1, w, s.y2 - s.y1);
+    }
+    for (const p of this.parts) {
+      const t = p.l / p.ml, r = ((p.s * t * 1.5) | 0) + 1;
+      g.drawImage(glow(r * 3, p.c), p.x - r * 3, p.y - r * 3);
+    }
+    g.restore();
+    for (const r of this.rings) {
+      const prog = 1 - r.l / r.ml, rad = r.maxr * (1 - Math.pow(1 - prog, 3)), fade = 1 - prog;
+      g.beginPath();
+      g.arc(r.x, r.y, Math.max(2, rad), 0, Math.PI * 2);
+      g.lineWidth = Math.max(1, r.w * fade);
+      g.strokeStyle = css(shade(r.c, 0.3 + 0.7 * fade));
+      g.stroke();
+    }
+  }
+  drawTexts(g) {
+    for (const t of this.texts) {
+      const age = t.ml - t.l;
+      let sc = 1;
+      if (t.pop) sc = 1 + 0.9 * Math.pow(Math.max(0, 1 - age / 0.22), 2);
+      sc *= 1 + 0.02 * Math.sin(age * 14);
+      g.save();
+      g.globalAlpha = Math.min(1, t.l / 0.5);
+      g.translate(t.x, t.y);
+      g.rotate(Math.sin(age * 6) * 2 * Math.PI / 180);
+      g.scale(sc, sc);
+      text(g, t.txt, t.size, css(t.c), 0, 0, "center", "middle");
+      g.restore();
+    }
+  }
+}
+
+/* ---------------------------------------------------------- background */
+class Background {
+  constructor() {
+    this.stars = Array.from({ length: 150 }, () => [rnd(0, W), rnd(0, H), rnd(0.15, 1)]);
+    this.t = 0; this.beat = 0; this.pulse = 0; this.rings = [];
+  }
+  update(dt, level, active) {
+    this.t += dt;
+    const bpm = active ? 100 + level * 6 : 70;
+    this.beat += dt;
+    if (this.beat >= 60 / bpm) { this.beat = 0; this.pulse = 1; this.rings.push(0); }
+    this.pulse = Math.max(0, this.pulse - dt * 3);
+    const spd = (1 + 0.12 * level) * (1 + 0.6 * this.pulse);
+    for (const s of this.stars) {
+      s[1] += dt * (30 + 300 * s[2] * s[2]) * spd;
+      if (s[1] > H) { s[0] = rnd(0, W); s[1] = -20; }
+    }
+    this.rings = this.rings.map(r => r + dt * 380).filter(r => r < 950);
+  }
+  draw(g, level) {
+    const hue = (this.t * 0.015 + level * 0.07) % 1;
+    const top = hsv2rgb(hue, 0.8, 0.22), bot = hsv2rgb(hue + 0.15, 0.9, 0.07 + 0.05 * this.pulse);
+    const grd = g.createLinearGradient(0, 0, 0, H);
+    grd.addColorStop(0, css(top)); grd.addColorStop(1, css(bot));
+    g.fillStyle = grd; g.fillRect(0, 0, W, H);
+    const cx = BX + COLS * CELL / 2, cy = BY + ROWS * CELL / 2, col = hsv2rgb(hue + 0.5, 0.7, 1);
+    g.lineWidth = 3;
+    for (const r of this.rings) {
+      g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2);
+      g.strokeStyle = css(shade(col, 0.4 * (1 - r / 950))); g.stroke();
+    }
+    for (const [x, y, z] of this.stars) {
+      const b = (80 + 175 * z) | 0, ln = 2 + z * 16 * (1 + this.pulse);
+      g.strokeStyle = `rgb(${b},${b},${Math.min(255, b + 40)})`;
+      g.lineWidth = z < 0.7 ? 1 : 2;
+      g.beginPath(); g.moveTo(x, y); g.lineTo(x, y - ln); g.stroke();
+    }
+  }
+}
+
+/* ---------------------------------------------------------- game */
+class Piece {
+  constructor(kind) {
+    this.kind = kind;
+    this.m = SHAPES[kind].map(r => r.slice());
+    this.x = Math.floor((COLS - this.m[0].length) / 2);
+    this.y = -this.m.findIndex(r => r.some(v => v));
+    this.px = this.x; this.py = this.y;
+  }
+}
+
+class Game {
+  constructor(canvas, ctx) {
+    this.canvas = canvas; this.g = ctx;
+    this.sound = new Sound();
+    this.bg = new Background();
+    this.fx = new FX();
+    this.keys = {};
+    this.t = 0; this.state = "title"; this.paused = false;
+    this.best = 0;
+    try { this.best = +localStorage.getItem("neon_tetris_best") || 0; } catch (e) {}
+    this.deco = Array.from({ length: 16 }, () => this.newDeco(rnd(0, H)));
+    this.vig = document.createElement("canvas"); this.vig.width = W; this.vig.height = H;
+    let v = this.vig.getContext("2d");
+    const vg = v.createRadialGradient(W / 2, H / 2, H * 0.32, W / 2, H / 2, H * 0.88);
+    vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(0,0,0,.7)");
+    v.fillStyle = vg; v.fillRect(0, 0, W, H);
+    this.scan = document.createElement("canvas"); this.scan.width = W; this.scan.height = H;
+    v = this.scan.getContext("2d"); v.fillStyle = "rgba(0,0,0,.15)";
+    for (let y = 0; y < H; y += 3) v.fillRect(0, y, W, 1);
+    this.reset();
+  }
+
+  /* ----- setup */
+  reset() {
+    this.grid = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+    this.bag = [];
+    this.queue = Array.from({ length: 5 }, () => this.drawKind());
+    this.hold = null; this.holdUsed = false;
+    this.score = 0; this.dispScore = 0; this.lines = 0; this.level = 1;
+    this.combo = -1; this.b2b = false;
+    this.fallT = 0; this.lockT = 0; this.lockResets = 0; this.lowest = -99;
+    this.das = 0; this.arrT = 0; this.hdir = 0;
+    this.clearRows = []; this.clearT = 0; this.overT = 0;
+    this.cur = null;
+    this.fx = new FX();
+  }
+  start() {
+    this.sound.init(); this.sound.resume();
+    this.reset();
+    this.state = "play"; this.paused = false;
+    this.sound.play("go"); this.sound.tempo = 1; this.sound.startBGM();
+    this.fx.popup("READY?  GO!", BX + COLS * CELL / 2, BY + 200, [255, 255, 255], 56, 1.3);
+    this.fx.flash = 0.6; this.fx.flashColor = [120, 160, 255];
+    this.spawn();
+  }
+  drawKind() {
+    if (!this.bag.length) {
+      this.bag = ORDER.slice();
+      for (let i = this.bag.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [this.bag[i], this.bag[j]] = [this.bag[j], this.bag[i]]; }
+    }
+    return this.bag.pop();
+  }
+  newDeco(y) {
+    const kind = ORDER[(Math.random() * 7) | 0];
+    let m = SHAPES[kind];
+    for (let i = (Math.random() * 4) | 0; i > 0; i--) m = rotCW(m);
+    return { kind, x: rnd(0, W - 100), y, sp: rnd(40, 160), m };
+  }
+  spawn(kind = null) {
+    if (!kind) { kind = this.queue.shift(); this.queue.push(this.drawKind()); }
+    this.cur = new Piece(kind);
+    this.fallT = 0; this.lockT = 0; this.lockResets = 0; this.lowest = this.cur.y;
+    if (this.collide(this.cur.m, this.cur.x, this.cur.y)) this.gameOver();
+  }
+
+  /* ----- rules */
+  collide(m, x, y) {
+    for (let r = 0; r < m.length; r++) for (let c = 0; c < m[r].length; c++) {
+      if (!m[r][c]) continue;
+      const gx = x + c, gy = y + r;
+      if (gx < 0 || gx >= COLS || gy >= ROWS) return true;
+      if (gy >= 0 && this.grid[gy][gx]) return true;
+    }
+    return false;
+  }
+  ghostY() { const p = this.cur; let y = p.y; while (!this.collide(p.m, p.x, y + 1)) y++; return y; }
+  cc(gx, gy) { return [BX + gx * CELL + CELL / 2, BY + gy * CELL + CELL / 2]; }
+  gravity() { return Math.max(0.012, Math.pow(0.8 - (this.level - 1) * 0.007, this.level - 1)); }
+  touched() { if (this.lockT > 0 && this.lockResets < 15) { this.lockT = 0; this.lockResets++; } }
+
+  move(dx) {
+    const p = this.cur;
+    if (p && !this.collide(p.m, p.x + dx, p.y)) {
+      p.x += dx; this.touched(); this.sound.play("move");
+      const [cx, cy] = this.cc(p.x + p.m[0].length / 2 - 0.5, p.y + p.m.length / 2);
+      this.fx.burst(cx - dx * 40, cy, COLORS[p.kind], 3, 120, 3, [0.2, 0.4], 100);
+      return true;
+    }
+    return false;
+  }
+  rotate(d) {
+    const p = this.cur;
+    const m = d > 0 ? rotCW(p.m) : rotCCW(p.m);
+    for (const [dx, dy] of KICKS) {
+      if (!this.collide(m, p.x + dx, p.y + dy)) {
+        p.m = m; p.x += dx; p.y += dy; this.touched(); this.sound.play("rotate");
+        const [cx, cy] = this.cc(p.x + m[0].length / 2 - 0.5, p.y + m.length / 2 - 0.5);
+        this.fx.burst(cx, cy, COLORS[p.kind], 8, 180, 3, [0.2, 0.5], 0);
+        this.fx.ring(cx, cy, COLORS[p.kind], 50, 0.25, 3);
+        return;
+      }
+    }
+  }
+  doHold() {
+    if (this.holdUsed || !this.cur) return;
+    const p = this.cur;
+    const [cx, cy] = this.cc(p.x + 1.5, p.y + 1);
+    this.fx.burst(cx, cy, COLORS[p.kind], 24, 300, 4);
+    this.fx.ring(cx, cy, COLORS[p.kind], 120, 0.4);
+    this.sound.play("hold");
+    const old = this.hold;
+    this.hold = p.kind;
+    this.spawn(old);
+    this.holdUsed = true;
+  }
+  hardDrop() {
+    const p = this.cur, y0 = p.y, gy = this.ghostY(), dist = gy - y0;
+    for (let c = 0; c < p.m[0].length; c++) {
+      const rows = []; for (let r = 0; r < p.m.length; r++) if (p.m[r][c]) rows.push(r);
+      if (!rows.length) continue;
+      const x = BX + (p.x + c) * CELL;
+      const ytop = Math.max(BY, BY + (y0 + Math.min(...rows)) * CELL);
+      const ybot = BY + (gy + Math.max(...rows) + 1) * CELL;
+      if (ybot > ytop) {
+        this.fx.streak(x, ytop, ybot, CELL, COLORS[p.kind]);
+        for (let i = 0; i < Math.min(6, 2 + Math.floor(dist / 3)); i++)
+          this.fx.burst(x + rnd(0, CELL), rnd(ytop, ybot), COLORS[p.kind], 1, 60, 3, [0.3, 0.7], -50);
+      }
+      this.fx.burst(x + CELL / 2, ybot, COLORS[p.kind], 14, 300, 4, [0.3, 0.8], 450);
+    }
+    const cx = BX + (p.x + p.m[0].length / 2) * CELL;
+    this.fx.ring(cx, BY + (gy + p.m.length) * CELL - CELL, COLORS[p.kind], 140, 0.45);
+    this.fx.shake += 7 + Math.min(dist, 20) * 0.4;
+    this.fx.zoom += 0.012;
+    this.score += 2 * dist;
+    p.y = gy; p.py = gy;
+    this.sound.play("hard");
+    this.lock(true);
+  }
+
+  lock(hard = false) {
+    const p = this.cur, cells = []; let over = false;
+    for (let r = 0; r < p.m.length; r++) for (let c = 0; c < p.m[r].length; c++) {
+      if (!p.m[r][c]) continue;
+      const gx = p.x + c, gy = p.y + r;
+      if (gy < 0) { over = true; continue; }
+      this.grid[gy][gx] = p.kind; cells.push([gx, gy]);
+    }
+    for (const [gx, gy] of cells) { const [cx, cy] = this.cc(gx, gy); this.fx.burst(cx, cy, COLORS[p.kind], 4, 160, 3, [0.2, 0.6]); }
+    if (!hard) { this.fx.shake += 2.5; this.sound.play("lock"); }
+    this.cur = null;
+    if (over) { this.gameOver(); return; }
+    const full = []; for (let r = 0; r < ROWS; r++) if (this.grid[r].every(v => v)) full.push(r);
+    if (full.length) this.startClear(full);
+    else { this.combo = -1; this.holdUsed = false; this.spawn(); }
+  }
+
+  startClear(rows) {
+    const n = rows.length;
+    this.state = "clearing"; this.clearRows = rows; this.clearT = 0; this.combo++;
+    const cx = BX + COLS * CELL / 2, cy = BY + (rows.reduce((a, b) => a + b, 0) / n) * CELL + CELL / 2;
+    const names = ["", "SINGLE", "DOUBLE", "TRIPLE", "TETRIS!!"];
+    const pcol = [null, [200,230,255], [120,255,160], [255,220,80], [255,80,200]][n];
+    this.fx.popup(names[n], cx, cy - 10, pcol, [0, 40, 48, 56, 76][n], 1.5);
+    this.fx.flash = [0, 0.25, 0.4, 0.55, 0.95][n]; this.fx.flashColor = pcol;
+    this.fx.shake += [0, 4, 9, 14, 30][n];
+    this.fx.zoom += [0, 0.01, 0.02, 0.035, 0.08][n];
+    for (const r of rows) this.fx.ring(cx, BY + r * CELL + CELL / 2, pcol, 200 + 60 * n, 0.7, 6);
+    let base = [0, 100, 300, 500, 800][n] * this.level;
+    if (n === 4) {
+      if (this.b2b) { base = Math.floor(base * 1.5); this.fx.popup("BACK-TO-BACK!", cx, cy + 55, [255,215,0], 34, 1.6); }
+      this.b2b = true;
+    } else this.b2b = false;
+    if (this.combo >= 1) {
+      base += 50 * this.combo * this.level;
+      this.fx.popup(`${this.combo} COMBO!`, cx, cy - 70, rainbow(this.t), 38 + Math.min(this.combo, 8) * 2, 1.4);
+      this.sound.play("combo");
+    }
+    this.score += base;
+    this.sound.play("clear" + n);
+  }
+  updateClear(dt) {
+    this.clearT += dt;
+    const col = Math.floor(Math.min(1, this.clearT / CLEAR_TIME) * COLS);
+    for (const r of this.clearRows) {
+      const [x, y] = this.cc(Math.min(col, COLS - 1), r);
+      this.fx.burst(x, y, null, 3, 260, 3, [0.2, 0.6], -80);
+    }
+    if (this.clearT >= CLEAR_TIME) this.finishClear();
+  }
+  finishClear() {
+    const rows = this.clearRows, n = rows.length;
+    for (const r of rows) for (let c = 0; c < COLS; c++) {
+      const [x, y] = this.cc(c, r), k = this.grid[r][c];
+      this.fx.burst(x, y, k ? COLORS[k] : null, 5 + n * 2, 250 + 80 * n, 4 + n * 0.5, [0.5, 1.2], 600);
+      if (Math.random() < 0.3) this.fx.burst(x, y, null, 2, 400, 3);
+    }
+    const keep = this.grid.filter((_, i) => !rows.includes(i));
+    this.grid = Array.from({ length: n }, () => Array(COLS).fill(null)).concat(keep);
+    const old = this.level;
+    this.lines += n; this.level = Math.floor(this.lines / 10) + 1;
+    this.sound.tempo = 1 + Math.min(0.5, (this.level - 1) * 0.04);
+    this.clearRows = []; this.state = "play";
+    if (this.level > old) this.levelUp();
+    if (!this.grid.some(r => r.some(v => v))) this.perfectClear();
+    this.holdUsed = false;
+    this.spawn();
+  }
+  levelUp() {
+    const cx = BX + COLS * CELL / 2, cy = BY + ROWS * CELL / 2;
+    this.fx.popup(`LEVEL ${this.level}!`, cx, cy - 60, [255,255,255], 64, 1.8);
+    this.sound.play("level");
+    this.fx.flash = 0.8; this.fx.flashColor = [255,255,255]; this.fx.zoom += 0.05;
+    for (let i = 0; i < 5; i++) this.fx.after(i * 0.12, () => this.fx.ring(cx, cy, rainbow(i / 5), 500, 0.9, 8));
+    for (let i = 0; i < 8; i++)
+      this.fx.burst(Math.random() < 0.5 ? BX : BX + COLS * CELL, rnd(BY, BY + ROWS * CELL), null, 25, 400, 4, [0.6, 1.4], 250);
+  }
+  perfectClear() {
+    const cx = BX + COLS * CELL / 2, cy = BY + ROWS * CELL / 2;
+    this.score += 3000 * this.level;
+    this.fx.popup("PERFECT CLEAR!!", cx, cy - 20, [255,235,90], 56, 2.5);
+    this.sound.play("perfect");
+    this.fx.flash = 1; this.fx.flashColor = [255,235,120];
+    for (let i = 0; i < 12; i++) this.fx.after(0.15 * i, () => {
+      const x = rnd(BX, BX + COLS * CELL), y = rnd(BY, BY + ROWS * CELL * 0.7), c = RAINBOW[(Math.random() * 36) | 0];
+      this.fx.burst(x, y, c, 60, 420, 5, [0.7, 1.5], 200);
+      this.fx.ring(x, y, c, 150, 0.6);
+      this.fx.shake += 4;
+    });
+  }
+  gameOver() {
+    this.state = "over"; this.cur = null; this.overT = 0;
+    this.sound.stopBGM(0.6); this.sound.play("over");
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      const k = this.grid[r][c];
+      if (k) { const [x, y] = this.cc(c, r); this.fx.burst(x, y, COLORS[k], 6, 450, 4, [0.6, 1.6], 700); }
+    }
+    this.grid = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+    this.fx.shake += 32; this.fx.zoom += 0.06; this.fx.flash = 0.9; this.fx.flashColor = [255, 40, 40];
+    if (this.score > this.best) {
+      this.best = this.score;
+      try { localStorage.setItem("neon_tetris_best", String(this.best)); } catch (e) {}
+    }
+  }
+
+  /* ----- input */
+  press(code) { this.keys[code] = true; }
+  release(code) { this.keys[code] = false; }
+  handleKey(code) {
+    if (code === "KeyM") { this.sound.init(); this.sound.toggleMusic(this.state === "play" || this.state === "clearing"); return; }
+    if (this.state === "title") { if (code === "Space" || code === "Enter") this.start(); return; }
+    if (code === "KeyR" || (this.state === "over" && (code === "Enter" || code === "Space") && this.overT > 0.8)) { this.start(); return; }
+    if (code === "KeyP" && this.state !== "over") { this.togglePause(); return; }
+    if (this.paused || this.state !== "play" || !this.cur) return;
+    if (code === "ArrowUp" || code === "KeyX") this.rotate(1);
+    else if (code === "KeyZ" || code === "ControlLeft") this.rotate(-1);
+    else if (code === "Space") this.hardDrop();
+    else if (code === "KeyC" || code === "ShiftLeft" || code === "ShiftRight") this.doHold();
+  }
+  togglePause(force) {
+    this.paused = force === undefined ? !this.paused : force;
+    this.sound.pause(this.paused);
+  }
+  tap() {            // 画面タップ(スマホ): タイトル/ゲームオーバーで開始
+    if (this.state === "title" || (this.state === "over" && this.overT > 0.8)) this.start();
+  }
+
+  /* ----- update */
+  update(dt) {
+    this.t += dt;
+    const active = (this.state === "play" || this.state === "clearing") && !this.paused;
+    this.bg.update(dt, this.level, active);
+    if (this.state === "title") {
+      for (const d of this.deco) { d.y += d.sp * dt; if (d.y > H + 100) Object.assign(d, this.newDeco(-100)); }
+      return;
+    }
+    if (this.paused) return;
+    this.fx.update(dt);
+    if (this.dispScore < this.score)
+      this.dispScore = Math.min(this.score, this.dispScore + Math.max(1, (this.score - this.dispScore) * dt * 8));
+    if (this.state === "play") this.updatePlay(dt);
+    else if (this.state === "clearing") this.updateClear(dt);
+    else if (this.state === "over") {
+      this.overT += dt;
+      if (Math.random() < 0.5) this.fx.burst(rnd(BX, BX + COLS * CELL), BY + ROWS * CELL, [255, 70, 50], 1, 60, 4, [1, 2], -120);
+    }
+  }
+  updatePlay(dt) {
+    const p = this.cur; if (!p) return;
+    const k = this.keys;
+    const d = (k.ArrowRight ? 1 : 0) - (k.ArrowLeft ? 1 : 0);
+    if (d === 0) { this.hdir = 0; this.das = this.arrT = 0; }
+    else if (d !== this.hdir) { this.hdir = d; this.das = this.arrT = 0; this.move(d); }
+    else {
+      this.das += dt;
+      if (this.das >= DAS) {
+        this.arrT += dt;
+        while (this.arrT >= ARR) { this.arrT -= ARR; if (!this.move(d)) break; }
+      }
+    }
+    const soft = !!k.ArrowDown;
+    let interval = this.gravity();
+    if (soft) interval = Math.min(interval, 0.03);
+    this.fallT += dt;
+    while (this.fallT >= interval) {
+      if (!this.collide(p.m, p.x, p.y + 1)) {
+        p.y++; this.fallT -= interval;
+        if (soft) {
+          this.score++;
+          const [cx, cy] = this.cc(p.x + p.m[0].length / 2 - 0.5, p.y + p.m.length - 1);
+          this.fx.burst(cx, cy, COLORS[p.kind], 2, 100, 3, [0.2, 0.5], -100);
+        }
+        if (p.y > this.lowest) { this.lowest = p.y; this.lockResets = 0; }
+      } else { this.fallT = 0; break; }
+    }
+    if (this.collide(p.m, p.x, p.y + 1)) {
+      this.lockT += dt;
+      if (this.lockT >= LOCK_DELAY) { this.lock(); return; }
+    } else this.lockT = 0;
+    const kk = Math.min(1, dt * 35);
+    p.px += (p.x - p.px) * kk; p.py += (p.y - p.py) * kk;
+  }
+
+  /* ----- draw */
+  draw() {
+    const g = this.g, fx = this.fx;
+    g.fillStyle = "#000"; g.fillRect(0, 0, W, H);
+    g.save();
+    if (fx.shake > 0.3) { const a = Math.min(fx.shake, 40); g.translate(rnd(-a, a) | 0, rnd(-a, a) | 0); }
+    if (fx.zoom > 0.003) {
+      const k = 1 + Math.min(fx.zoom, 0.15);
+      g.translate(W / 2, H / 2); g.scale(k, k); g.translate(-W / 2, -H / 2);
+    }
+    this.bg.draw(g, this.level);
+    if (this.state === "title") this.drawTitle(g);
+    else {
+      this.drawBoard(g); this.drawHud(g); fx.draw(g); fx.drawTexts(g);
+      if (this.state === "over") this.drawOver(g);
+    }
+    g.restore();
+    if (fx.flash > 0.01) {
+      g.save(); g.globalCompositeOperation = "lighter";
+      g.fillStyle = css(shade(fx.flashColor, Math.min(1, fx.flash) * 0.8));
+      g.fillRect(0, 0, W, H); g.restore();
+    }
+    g.drawImage(this.vig, 0, 0);
+    g.drawImage(this.scan, 0, 0);
+    if (this.paused) {
+      g.fillStyle = "rgba(0,0,20,.67)"; g.fillRect(0, 0, W, H);
+      text(g, "PAUSED", 80, "#fff", W / 2, H / 2 - 20, "center", "middle");
+      text(g, "press P to resume", 24, "#aabfff", W / 2, H / 2 + 50, "center", "middle");
+    }
+  }
+  drawTitle(g) {
+    for (const d of this.deco) {
+      const sp = cellSprite(shade(COLORS[d.kind], 0.55), 28);
+      for (let r = 0; r < d.m.length; r++) for (let c = 0; c < d.m[r].length; c++)
+        if (d.m[r][c]) g.drawImage(sp, d.x + c * 28, d.y + r * 28);
+    }
+    const word = "TETRIS", x0 = W / 2 - 6 * 112 / 2 + 56;
+    for (let i = 0; i < 6; i++) {
+      const col = rainbow(this.t * 0.4 + i * 0.12), y = 340 + Math.sin(this.t * 3 + i * 0.7) * 18;
+      g.save(); g.globalCompositeOperation = "lighter";
+      g.drawImage(glow(90, col, 0.35), x0 + i * 112 - 90, y - 90); g.restore();
+      text(g, word[i], 140, css(col), x0 + i * 112, y, "center", "middle");
+    }
+    text(g, "N E O N   B L A S T", 38, css(rainbow(this.t * 0.3 + 0.5)), W / 2, 150, "center", "middle");
+    if (Math.floor(this.t * 2) % 2 === 0) text(g, "PRESS  SPACE  /  TAP  TO  START", 32, "#fff", W / 2, 500, "center", "middle");
+    if (this.best) text(g, `BEST  ${this.best}`, 28, "#ffd700", W / 2, 555, "center", "middle");
+    text(g, "LEFT/RIGHT move   DOWN soft drop   UP / X rotate   Z rotate back", 17, "#96aae6", W / 2, 600, "center", "middle", false);
+    text(g, "SPACE hard drop   C / SHIFT hold   P pause   M music   R restart", 17, "#96aae6", W / 2, 628, "center", "middle", false);
+  }
+  box(g, x, y, w, h, title) {
+    rr(g, x, y, w, h, 10); g.fillStyle = "rgba(8,10,30,.69)"; g.fill();
+    g.lineWidth = 2; g.strokeStyle = css(shade(rainbow(this.t * 0.15), 0.8)); g.stroke();
+    if (title) text(g, title, 18, "#96aaff", x + w / 2, y + 6, "center", "top");
+  }
+  drawBoard(g) {
+    const col = rainbow(this.t * 0.2), pulse = this.bg.pulse;
+    g.lineWidth = 1;
+    for (let i = 1; i < 9; i++) {
+      g.strokeStyle = css(shade(col, (0.35 + 0.35 * pulse) * (1 - i / 9)));
+      g.strokeRect(BX - i + 0.5, BY - i + 0.5, COLS * CELL + 2 * i - 1, ROWS * CELL + 2 * i - 1);
+    }
+    g.fillStyle = "rgba(5,6,20,.69)"; g.fillRect(BX, BY, COLS * CELL, ROWS * CELL);
+    g.strokeStyle = "rgb(28,34,70)"; g.beginPath();
+    for (let i = 0; i <= COLS; i++) { g.moveTo(BX + i * CELL + 0.5, BY); g.lineTo(BX + i * CELL + 0.5, BY + ROWS * CELL); }
+    for (let i = 0; i <= ROWS; i++) { g.moveTo(BX, BY + i * CELL + 0.5); g.lineTo(BX + COLS * CELL, BY + i * CELL + 0.5); }
+    g.stroke();
+    g.lineWidth = 2; g.strokeStyle = css(col); g.strokeRect(BX - 2, BY - 2, COLS * CELL + 4, ROWS * CELL + 4);
+
+    const gr = 24 + 4 * Math.floor(pulse * 2);
+    g.save(); g.globalCompositeOperation = "lighter";
+    for (let r = 0; r < ROWS; r++) { if (this.clearRows.includes(r)) continue;
+      for (let c = 0; c < COLS; c++) { const k = this.grid[r][c]; if (!k) continue;
+        const [cx, cy] = this.cc(c, r); g.drawImage(glow(gr, COLORS[k], 0.3), cx - gr, cy - gr); } }
+    g.restore();
+    for (let r = 0; r < ROWS; r++) { if (this.clearRows.includes(r)) continue;
+      for (let c = 0; c < COLS; c++) { const k = this.grid[r][c]; if (k) g.drawImage(cellSprite(COLORS[k]), BX + c * CELL, BY + r * CELL); } }
+
+    for (const r of this.clearRows) for (let c = 0; c < COLS; c++) {
+      const t = this.clearT;
+      const colr = Math.floor(t * 24) % 2 === 0 ? [255, 255, 255] : rainbow(c / COLS + t * 2);
+      const sz = CELL * (1 + 0.3 * Math.sin(Math.min(1, t / CLEAR_TIME) * Math.PI));
+      const [cx, cy] = this.cc(c, r);
+      g.save(); g.globalCompositeOperation = "lighter"; g.drawImage(glow(40, colr, 0.6), cx - 40, cy - 40); g.restore();
+      rr(g, cx - sz / 2, cy - sz / 2, sz, sz, 4); g.fillStyle = css(colr); g.fill();
+    }
+
+    const p = this.cur;
+    if (p && this.state === "play") {
+      const gy = this.ghostY(), cp = COLORS[p.kind];
+      g.lineWidth = 2; g.strokeStyle = css(shade(cp, 0.85));
+      for (let r = 0; r < p.m.length; r++) for (let c = 0; c < p.m[r].length; c++)
+        if (p.m[r][c] && gy + r >= 0) { rr(g, BX + (p.x + c) * CELL + 2, BY + (gy + r) * CELL + 2, CELL - 4, CELL - 4, 4); g.stroke(); }
+      const lf = this.lockT / LOCK_DELAY;
+      for (let r = 0; r < p.m.length; r++) for (let c = 0; c < p.m[r].length; c++) {
+        if (!p.m[r][c] || p.y + r < 0) continue;
+        const x = BX + (p.px + c) * CELL, y = BY + (p.py + r) * CELL;
+        g.save(); g.globalCompositeOperation = "lighter";
+        g.drawImage(glow(46, cp, 0.55), x + CELL / 2 - 46, y + CELL / 2 - 46);
+        g.restore();
+        g.drawImage(cellSprite(cp), x, y);
+        if (lf > 0.05) { g.save(); g.globalCompositeOperation = "lighter"; g.fillStyle = `rgba(255,255,255,${lf * 0.5})`; g.fillRect(x, y, CELL, CELL); g.restore(); }
+      }
+    }
+  }
+  drawMini(g, kind, cx, cy, size, dim = false) {
+    const m = SHAPES[kind];
+    const rs = [], cs = [];
+    m.forEach((row, r) => row.forEach((v, c) => { if (v) { rs.push(r); cs.push(c); } }));
+    const r0 = Math.min(...rs), c0 = Math.min(...cs);
+    const w = (Math.max(...cs) - c0 + 1) * size, h = (Math.max(...rs) - r0 + 1) * size;
+    const col = shade(COLORS[kind], dim ? 0.35 : 1);
+    const sp = cellSprite(col, size);
+    if (!dim) { g.save(); g.globalCompositeOperation = "lighter"; g.drawImage(glow(size * 3, col, 0.35), cx - size * 3, cy - size * 3); g.restore(); }
+    m.forEach((row, r) => row.forEach((v, c) => { if (v) g.drawImage(sp, cx - w / 2 + (c - c0) * size, cy - h / 2 + (r - r0) * size); }));
+  }
+  stat(g, label, value, y, h, color = "#fff") {
+    this.box(g, 30, y, 210, h, label);
+    text(g, value, 34, color, 225, y + h - 12, "right", "bottom");
+  }
+  drawHud(g) {
+    this.box(g, 30, 60, 210, 130, "HOLD");
+    if (this.hold) this.drawMini(g, this.hold, 135, 135, 26, this.holdUsed);
+    this.stat(g, "SCORE", String(Math.floor(this.dispScore)), 205, 100);
+    text(g, `BEST ${this.best}`, 16, "#ffd700", 225, 233, "right", "top", false);
+    this.stat(g, "LEVEL", String(this.level), 320, 75, css(rainbow(this.t * 0.5)));
+    this.stat(g, "LINES", String(this.lines), 410, 75);
+    if (this.combo >= 1) {
+      g.save(); g.translate(135, 520); const sc = 1 + 0.15 * Math.sin(this.t * 12); g.scale(sc, sc);
+      text(g, `COMBO x${this.combo}`, 30, css(rainbow(this.t * 2)), 0, 0, "center", "middle"); g.restore();
+    }
+    if (this.b2b) text(g, "BACK-TO-BACK", 20, "#ffd700", 135, 560, "center", "middle");
+    this.box(g, 620, 60, 200, 380, "NEXT");
+    for (let i = 0; i < 3; i++) this.drawMini(g, this.queue[i], 720, 140 + i * 105, i ? 24 : 28);
+    const help = ["LEFT/RIGHT  move", "DOWN  soft drop", "UP / X  rotate", "Z  rotate back", "SPACE  hard drop", "C / SHIFT  hold", "P pause  M music", "R restart"];
+    help.forEach((l, i) => text(g, l, 14, "#8296d2", 625, 470 + i * 21, "left", "top", false));
+  }
+  drawOver(g) {
+    const cx = BX + COLS * CELL / 2;
+    g.fillStyle = `rgba(20,0,0,${Math.min(0.6, this.overT * 0.8)})`; g.fillRect(BX, BY, COLS * CELL, ROWS * CELL);
+    if (this.overT > 0.3) {
+      g.save(); g.translate(cx, BY + 230); const sc = 1 + 0.05 * Math.sin(this.t * 6); g.scale(sc, sc);
+      text(g, "GAME OVER", 52, "#ff4646", 0, 0, "center", "middle"); g.restore();
+      text(g, `SCORE  ${this.score}`, 30, "#fff", cx, BY + 300, "center", "middle");
+      if (this.score >= this.best && this.score > 0) text(g, "NEW RECORD!", 30, css(rainbow(this.t * 2)), cx, BY + 345, "center", "middle");
+      if (this.overT > 0.8 && Math.floor(this.t * 2) % 2 === 0) text(g, "ENTER / TAP  RETRY", 24, "#fff", cx, BY + 410, "center", "middle");
+    }
+  }
+}
+
+/* ---------------------------------------------------------- boot */
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const pad = document.getElementById("pad");
+const game = new Game(canvas, ctx);
+const isTouch = matchMedia("(pointer: coarse)").matches || "ontouchstart" in window;
+if (isTouch) pad.style.display = "grid";
+
+let renderScale = 1;
+function resize() {
+  const padH = isTouch ? pad.offsetHeight : 0;
+  const cssScale = Math.min(innerWidth / W, (innerHeight - padH) / H);
+  canvas.style.width = Math.floor(W * cssScale) + "px";
+  canvas.style.height = Math.floor(H * cssScale) + "px";
+  renderScale = Math.min(2, Math.max(1, cssScale * (window.devicePixelRatio || 1)));
+  canvas.width = Math.floor(W * renderScale);
+  canvas.height = Math.floor(H * renderScale);
+}
+addEventListener("resize", resize);
+resize();
+
+const GAME_KEYS = new Set(["ArrowLeft","ArrowRight","ArrowDown","ArrowUp","Space","KeyX","KeyZ","KeyC","KeyP","KeyM","KeyR","Enter","ControlLeft","ShiftLeft","ShiftRight"]);
+addEventListener("keydown", e => {
+  if (!GAME_KEYS.has(e.code)) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  game.press(e.code);
+  game.handleKey(e.code);
+});
+addEventListener("keyup", e => { if (GAME_KEYS.has(e.code)) game.release(e.code); });
+addEventListener("blur", () => { game.keys = {}; if (game.state === "play" && !game.paused) game.togglePause(true); });
+document.addEventListener("visibilitychange", () => { if (document.hidden && game.state === "play" && !game.paused) game.togglePause(true); });
+canvas.addEventListener("pointerdown", e => { e.preventDefault(); game.sound.init(); game.sound.resume(); game.tap(); });
+
+for (const b of pad.querySelectorAll("button")) {
+  const code = b.dataset.k, hold = b.dataset.hold === "1";
+  b.addEventListener("pointerdown", e => {
+    e.preventDefault(); game.sound.init(); game.sound.resume();
+    if (game.state === "title" || (game.state === "over" && game.overT > 0.8)) { game.tap(); return; }
+    if (hold) game.press(code); else game.handleKey(code);
+  });
+  if (hold) for (const ev of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(ev, () => game.release(code));
+  b.addEventListener("contextmenu", e => e.preventDefault());
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+  game.update(dt);
+  game.draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
